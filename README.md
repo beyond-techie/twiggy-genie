@@ -78,7 +78,7 @@ Intents run: 25
 Task success: 100%
 Constraint violations: 0
 Average tool calls: 2.60
-Average latency: 8 ms
+Average latency: 10 ms
 Cost: $0 (deterministic local agent; no external LLM)
 ```
 
