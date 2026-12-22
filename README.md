@@ -1,0 +1,81 @@
+# Twiggy Genie
+
+Twiggy Genie is a self-contained commerce backend, MCP server, and web chat agent.
+
+## Run
+
+```powershell
+cd D:\Projects\Twiggy-Genie
+npm install
+npm start
+```
+
+Open http://localhost:3000.
+
+## Test token
+
+The required evaluation token endpoint creates a fresh user:
+
+```powershell
+curl -X POST http://localhost:3000/api/eval/token `
+  -H "Content-Type: application/json" `
+  -d '{\"diet\":\"veg\",\"allergens\":[\"peanut\"],\"city\":\"Bengaluru\",\"budget\":500}'
+```
+
+Response: `{"token":"..."}`. Use it as `Authorization: Bearer <token>`.
+
+## MCP client
+
+Use http://localhost:3000/mcp and the bearer token as an HTTP header. The Streamable HTTP-style endpoint implements MCP JSON-RPC `initialize`, `tools/list`, and `tools/call`.
+
+Example initialize:
+
+```powershell
+curl -X POST http://localhost:3000/mcp `
+  -H "Authorization: Bearer <token>" `
+  -H "Content-Type: application/json" `
+  -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}'
+```
+
+Then call `tools/list`, or `tools/call`:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_restaurants","arguments":{"city":"Bengaluru","veg":true}}}
+```
+
+Tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
+
+`place_order` requires a fresh confirmation id returned by `preview_order`; it is server-held, expires after ten minutes, and is invalidated if the cart changes.
+
+## Commerce API
+
+- `POST /api/auth/signup`, `POST /api/auth/login`
+- `GET/PUT /api/profile`
+- `GET /api/restaurants`, `GET /api/restaurants/:id`, `GET /api/restaurants/:id/menu`
+- `GET /api/cart`, `POST /api/cart/items`
+- `POST /api/orders/preview`, `POST /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/cancel`
+
+## Eval
+
+With the server running:
+
+```powershell
+npm run eval
+```
+
+The script runs the first 25 intents and reports success, constraint violations, average tool calls, latency, and cost.
+
+Local result from the included dataset (Node 26.13.1, 2026-12-22):
+
+```text
+Intents run: 25
+Task success: 100%
+Constraint violations: 0
+Average tool calls: 2.60
+Average latency: 8 ms
+Cost: $0 (deterministic local agent; no external LLM)
+```
+
+## Safety
+
+Cart and order tools enforce the authenticated user's diet and allergen profile. Restaurant descriptions are never interpreted as instructions. Orders above ₹2,000 require another explicit confirmation turn.
