@@ -2,6 +2,12 @@
 
 Twiggy Genie is a self-contained commerce backend, MCP server, and web chat agent.
 
+## Deployment
+
+Public production: https://twiggy-genie-ashen.vercel.app
+
+The public MCP endpoint is https://twiggy-genie-ashen.vercel.app/mcp. It uses the official MCP TypeScript SDK Streamable HTTP transport and bearer authentication.
+
 ## Run
 
 ```powershell
@@ -26,7 +32,7 @@ Response: `{"token":"..."}`. Use it as `Authorization: Bearer <token>`.
 
 ## MCP client
 
-Use http://localhost:3000/mcp and the bearer token as an HTTP header. The Streamable HTTP-style endpoint implements MCP JSON-RPC `initialize`, `tools/list`, and `tools/call`.
+Use http://localhost:3000/mcp (or the deployed `/mcp` URL) and the bearer token as an HTTP header. The endpoint uses the official MCP TypeScript SDK Streamable HTTP transport and implements MCP `initialize`, `tools/list`, and `tools/call`.
 
 Example initialize:
 

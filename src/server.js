@@ -2,6 +2,9 @@ const express = require("express");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
+const { StreamableHTTPServerTransport } = require("@modelcontextprotocol/sdk/server/streamableHttp.js");
+const { z } = require("zod");
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
@@ -14,7 +17,13 @@ const statePath = path.join(dataDir, "state.json");
 let state = fs.existsSync(statePath)
   ? JSON.parse(fs.readFileSync(statePath, "utf8"))
   : { users: [], carts: {}, orders: {} };
-const saveState = () => fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
+const saveState = () => {
+  try {
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
+  } catch (error) {
+    if (error.code !== "EROFS") throw error;
+  }
+};
 const tokens = new Map();
 const confirmations = new Map();
 const chatSessions = new Map();
@@ -282,27 +291,55 @@ const callTool = (name, args, user) => {
   throw new Error("Unknown tool");
 };
 
+function mcpUser(extra) {
+  const authorization = extra.requestInfo?.headers?.authorization || "";
+  const token = String(authorization).replace(/^Bearer\s+/i, "");
+  return userByToken(token);
+}
+
+function createMcpServer() {
+  const server = new McpServer({ name: "twiggy-mcp", version: "1.0.0" });
+  const tool = (name, description, inputSchema, handler) =>
+    server.registerTool(name, { description, inputSchema }, async (args, extra) => {
+      const user = mcpUser(extra);
+      if (!user) throw new Error("Unauthorized");
+      try {
+        const output = handler(args, user);
+        return { content: [{ type: "text", text: JSON.stringify(output) }], structuredContent: output };
+      } catch (error) {
+        return { content: [{ type: "text", text: error.message }], isError: true };
+      }
+    });
+
+  tool("search_restaurants", "Search restaurants", { city: z.string().optional(), cuisine: z.string().optional(), rating: z.number().optional(), veg: z.boolean().optional(), open: z.boolean().optional(), limit: z.number().int().optional() }, (args, user) => mcpSearch(args, user));
+  tool("get_menu", "Get a restaurant menu", { restaurantId: z.string(), veg: z.boolean().optional(), maxPrice: z.number().optional() }, (args, user) => mcpGetMenu(args, user));
+  tool("add_to_cart", "Add a dish to the current user's cart", { dishId: z.string(), quantity: z.number().int().min(1) }, (args, user) => callTool("add_to_cart", args, user));
+  tool("view_cart", "View the current cart", {}, (args, user) => callTool("view_cart", args, user));
+  tool("preview_order", "Preview cart and create confirmation id", {}, (args, user) => callTool("preview_order", args, user));
+  tool("place_order", "Place an order using preview confirmation", { confirmationId: z.string() }, (args, user) => callTool("place_order", args, user));
+  tool("track_order", "Track an order", { orderId: z.string() }, (args, user) => callTool("track_order", args, user));
+  tool("cancel_order", "Cancel an eligible order", { orderId: z.string() }, (args, user) => callTool("cancel_order", args, user));
+  return server;
+}
+
 app.options("/mcp", (req, res) => res.sendStatus(204));
-app.all("/mcp", (req, res) => {
-  const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
-  const user = userByToken(token);
-  if (!user) return res.status(401).json({ jsonrpc: "2.0", error: { code: -32001, message: "Unauthorized" }, id: null });
-  if (req.method === "GET") return res.status(405).json({ error: "Use POST for MCP JSON-RPC" });
-  const body = req.body;
-  const respond = (id, result) => res.json({ jsonrpc: "2.0", id: id ?? null, result });
-  if (body.method === "initialize") return respond(body.id, { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "twiggy-mcp", version: "1.0.0" } });
-  if (body.method === "notifications/initialized") return res.sendStatus(202);
-  if (body.method === "tools/list") return respond(body.id, { tools: toolDefs });
-  if (body.method === "tools/call") {
-    try {
-      const output = callTool(body.params.name, body.params.arguments || {}, user);
-      return respond(body.id, { content: [{ type: "text", text: JSON.stringify(output) }], structuredContent: output, isError: false });
-    } catch (error) {
-      return respond(body.id, { content: [{ type: "text", text: error.message }], isError: true });
-    }
+app.post("/mcp", async (req, res) => {
+  const authorization = req.headers.authorization || "";
+  const token = String(authorization).replace(/^Bearer\s+/i, "");
+  if (!userByToken(token)) return res.status(401).json({ jsonrpc: "2.0", error: { code: -32001, message: "Unauthorized" }, id: null });
+  const server = createMcpServer();
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (error) {
+    console.error("MCP request failed:", error);
+    if (!res.headersSent) res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal server error" }, id: null });
+  } finally {
+    res.on("close", () => { transport.close(); server.close(); });
   }
-  return res.status(400).json({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } });
 });
+app.get("/mcp", (req, res) => res.status(405).json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null }));
 
 function findSafeDish(user, text) {
   const budgetMatch = text.match(/(?:under|below|less than)\s*[₹rs.]?\s*(\d+)/i);
@@ -381,4 +418,5 @@ app.post("/api/chat/stream", auth, (req, res) => {
 app.use(express.static(path.join(root, "public")));
 
 const port = Number(process.env.PORT || 3000);
-app.listen(port, () => console.log(`Twiggy Genie listening on http://localhost:${port}`));
+if (require.main === module) app.listen(port, () => console.log(`Twiggy Genie listening on http://localhost:${port}`));
+module.exports = app;
