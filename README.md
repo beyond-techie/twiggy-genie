@@ -4,6 +4,10 @@ Twiggy Genie is a self-contained commerce backend, MCP server, and web chat agen
 
 ## Deployment
 
+Render production: https://twiggy-genie-dasc.onrender.com
+
+The Render Blueprint is [render.yaml](render.yaml). It deploys the Express API, MCP endpoint, and web UI as one Web Service. Set `DATABASE_URL` in Render's environment settings (the repository blueprint leaves it as a manual secret).
+
 Public production: https://twiggy-genie-ashen.vercel.app
 
 Production persistence: Neon Postgres is connected to the Vercel project through the Neon integration. The server creates `twiggy_state` automatically and uses `DATABASE_URL` when present.
