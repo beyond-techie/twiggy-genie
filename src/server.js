@@ -5,6 +5,7 @@ const path = require("path");
 const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
 const { StreamableHTTPServerTransport } = require("@modelcontextprotocol/sdk/server/streamableHttp.js");
 const { z } = require("zod");
+const { Pool } = require("pg");
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
@@ -14,20 +15,45 @@ const dataDir = path.join(root, "data");
 const restaurants = JSON.parse(fs.readFileSync(path.join(dataDir, "restaurants.json"), "utf8"));
 const dishes = JSON.parse(fs.readFileSync(path.join(dataDir, "dishes.json"), "utf8"));
 const statePath = path.join(dataDir, "state.json");
-let state = fs.existsSync(statePath)
-  ? JSON.parse(fs.readFileSync(statePath, "utf8"))
-  : { users: [], carts: {}, orders: {} };
-const saveState = () => {
-  try {
-    fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
-  } catch (error) {
-    if (error.code !== "EROFS") throw error;
-  }
-};
 const tokens = new Map();
 const confirmations = new Map();
 const chatSessions = new Map();
-for (const user of state.users || []) if (user.token) tokens.set(user.token, user);
+const pool = process.env.DATABASE_URL ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_SSL === "false" ? false : { rejectUnauthorized: false } }) : null;
+let state = { users: [], carts: {}, orders: {} };
+
+async function loadState() {
+  if (pool) {
+    await pool.query("CREATE TABLE IF NOT EXISTS twiggy_state (id integer PRIMARY KEY, value jsonb NOT NULL)");
+    const result = await pool.query("SELECT value FROM twiggy_state WHERE id = 1");
+    state = result.rows.length ? result.rows[0].value : { users: [], carts: {}, orders: {} };
+  } else if (fs.existsSync(statePath)) {
+    state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  }
+  tokens.clear();
+  for (const user of state.users || []) if (user.token) tokens.set(user.token, user);
+}
+const stateReady = loadState();
+
+async function saveState() {
+  try {
+    if (pool) {
+      await pool.query("INSERT INTO twiggy_state (id, value) VALUES (1, $1::jsonb) ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value", [JSON.stringify(state)]);
+      return;
+    }
+    try {
+      fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
+    } catch (error) {
+      if (error.code !== "EROFS") throw error;
+    }
+  } catch (error) {
+    console.error("Failed to persist Twiggy state:", error);
+  }
+}
+
+app.use(async (req, res, next) => {
+  await stateReady;
+  next();
+});
 
 const cityCenters = {
   Bengaluru: { lat: 12.9716, lng: 77.5946 },

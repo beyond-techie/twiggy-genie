@@ -6,7 +6,11 @@ Twiggy Genie is a self-contained commerce backend, MCP server, and web chat agen
 
 Public production: https://twiggy-genie-ashen.vercel.app
 
+Production persistence: Neon Postgres is connected to the Vercel project through the Neon integration. The server creates `twiggy_state` automatically and uses `DATABASE_URL` when present.
+
 The public MCP endpoint is https://twiggy-genie-ashen.vercel.app/mcp. It uses the official MCP TypeScript SDK Streamable HTTP transport and bearer authentication.
+
+Automatic GitHub deployments require the Vercel GitHub App to be installed and repository access granted for `beyond-techie/twiggy-genie`. If Vercel cannot connect the repository, configure the app at https://github.com/apps/vercel and retry `vercel git connect`.
 
 ## Run
 
