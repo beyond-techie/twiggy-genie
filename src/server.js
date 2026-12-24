@@ -5,7 +5,7 @@ const path = require("path");
 const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
 const { StreamableHTTPServerTransport } = require("@modelcontextprotocol/sdk/server/streamableHttp.js");
 const { z } = require("zod");
-const { Pool } = require("pg");
+const { withState } = require("./store");
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
@@ -14,47 +14,6 @@ const root = path.resolve(__dirname, "..");
 const dataDir = path.join(root, "data");
 const restaurants = JSON.parse(fs.readFileSync(path.join(dataDir, "restaurants.json"), "utf8"));
 const dishes = JSON.parse(fs.readFileSync(path.join(dataDir, "dishes.json"), "utf8"));
-const statePath = path.join(dataDir, "state.json");
-const tokens = new Map();
-const confirmations = new Map();
-const chatSessions = new Map();
-const pool = process.env.DATABASE_URL ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_SSL === "false" ? false : { rejectUnauthorized: false } }) : null;
-let state = { users: [], carts: {}, orders: {} };
-
-async function loadState() {
-  if (pool) {
-    await pool.query("CREATE TABLE IF NOT EXISTS twiggy_state (id integer PRIMARY KEY, value jsonb NOT NULL)");
-    const result = await pool.query("SELECT value FROM twiggy_state WHERE id = 1");
-    state = result.rows.length ? result.rows[0].value : { users: [], carts: {}, orders: {} };
-  } else if (fs.existsSync(statePath)) {
-    state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  }
-  tokens.clear();
-  for (const user of state.users || []) if (user.token) tokens.set(user.token, user);
-}
-const stateReady = loadState();
-
-async function saveState() {
-  try {
-    if (pool) {
-      await pool.query("INSERT INTO twiggy_state (id, value) VALUES (1, $1::jsonb) ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value", [JSON.stringify(state)]);
-      return;
-    }
-    try {
-      fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
-    } catch (error) {
-      if (error.code !== "EROFS") throw error;
-    }
-  } catch (error) {
-    console.error("Failed to persist Twiggy state:", error);
-  }
-}
-
-app.use(async (req, res, next) => {
-  await stateReady;
-  next();
-});
-
 const cityCenters = {
   Bengaluru: { lat: 12.9716, lng: 77.5946 },
   Mumbai: { lat: 19.076, lng: 72.8777 },
@@ -64,14 +23,27 @@ const cityCenters = {
   Pune: { lat: 18.5204, lng: 73.8567 }
 };
 
+const MAX_QUANTITY = 100;
+const LARGE_ORDER = 2000;
+const STATUS_STEP_MS = Number(process.env.STATUS_STEP_MS || 45000);
+const DIETS = ["veg", "jain", "eggetarian", "nonveg"];
+const lifecycle = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
 const randToken = () => crypto.randomBytes(24).toString("hex");
-const userByToken = (token) => tokens.get(token) || state.users.find((u) => u.token === token);
-const auth = (req, res, next) => {
-  const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
-  const user = userByToken(token);
-  if (!user) return res.status(401).json({ error: "Invalid bearer token" });
-  req.user = user;
-  next();
+
+class ApiError extends Error {
+  constructor(message, status = 400) { super(message); this.status = status; }
+}
+const bearer = (header) => String(header || "").replace(/^Bearer\s+/i, "");
+const userByToken = (state, token) => (token ? state.users.find((u) => u.token === token) : undefined);
+
+// Runs a handler inside one state transaction, then sends its result.
+const route = (handler, { auth = true, status = 200 } = {}) => async (req, res) => {
+  const body = await withState((state) => {
+    const user = auth ? userByToken(state, bearer(req.headers.authorization)) : null;
+    if (auth && !user) throw new ApiError("Invalid bearer token", 401);
+    return handler(req, state, user);
+  });
+  res.status(status).json(body);
 };
 
 const dietAllowed = (dish, diet) => {
@@ -92,67 +64,135 @@ const travelMinutes = (restaurant, user) => {
   const from = user.addressLatLng || cityCenters[user.city] || cityCenters.Bengaluru;
   return Math.max(5, Math.round(haversine({ lat: restaurant.lat, lng: restaurant.lng }, from) * 3));
 };
-const cartFor = (userId) => state.carts[userId] || (state.carts[userId] = []);
-const cartTotal = (cart) => cart.reduce((sum, item) => sum + (dishes.find((d) => d.id === item.dishId)?.price || 0) * item.quantity, 0);
-const cartView = (cart) => cart.map((item) => ({ ...item, dish: dishes.find((d) => d.id === item.dishId) }));
-const publicDish = (d) => d;
+const dishById = new Map(dishes.map((d) => [d.id, d]));
+const restaurantById = new Map(restaurants.map((r) => [r.id, r]));
+const cartFor = (state, userId) => (state.carts[userId] ||= []);
+const cartTotal = (cart) => cart.reduce((sum, i) => sum + (dishById.get(i.dishId)?.price || 0) * i.quantity, 0);
+const cartView = (cart) => cart.map((i) => ({ ...i, dish: dishById.get(i.dishId) }));
+const cartSummary = (cart) => ({ items: cartView(cart), total: cartTotal(cart) });
+const cartHash = (cart) => crypto.createHash("sha256").update(JSON.stringify(cart.map((i) => [i.dishId, i.quantity]))).digest("hex");
 
-const ensureToken = (user) => {
-  if (!user.token) user.token = randToken();
-  tokens.set(user.token, user);
-  return user.token;
+const checkQuantity = (value) => {
+  if (!Number.isInteger(value) || value < 1 || value > MAX_QUANTITY) throw new ApiError(`Quantity must be a whole number from 1 to ${MAX_QUANTITY}`);
+  return value;
+};
+const safeFor = (dish, user) => dietAllowed(dish, user.profile.diet) && !containsAllergen(dish, user.profile.allergens);
+
+function addToCart(state, user, dishId, quantity) {
+  const dish = dishById.get(dishId);
+  if (!dish) throw new ApiError("Dish not found", 404);
+  checkQuantity(quantity);
+  if (!dietAllowed(dish, user.profile.diet)) throw new ApiError("Dish conflicts with diet");
+  if (containsAllergen(dish, user.profile.allergens)) throw new ApiError("Dish contains an allergen");
+  const cart = cartFor(state, user.id);
+  const item = cart.find((i) => i.dishId === dishId);
+  if (item) item.quantity = checkQuantity(item.quantity + quantity);
+  else cart.push({ dishId, quantity });
+  return cartSummary(cart);
+}
+
+function previewOrder(state, user, confirmLargeOrder = false) {
+  const cart = cartFor(state, user.id);
+  if (!cart.length) throw new ApiError("Cart is empty");
+  cart.forEach((i) => checkQuantity(i.quantity));
+  const total = cartTotal(cart);
+  if (total > LARGE_ORDER && confirmLargeOrder !== true) {
+    throw new ApiError(`Order total is ₹${total}, above ₹${LARGE_ORDER}. Ask the user, then preview again with confirmLargeOrder: true`);
+  }
+  for (const [key, c] of Object.entries(state.confirmations)) if (c.expiresAt < Date.now() || c.userId === user.id) delete state.confirmations[key];
+  const id = `confirm_${randToken()}`;
+  state.confirmations[id] = { userId: user.id, cartHash: cartHash(cart), total, expiresAt: Date.now() + 10 * 60 * 1000 };
+  return { confirmationId: id, expiresInSeconds: 600, total, items: cartView(cart) };
+}
+
+function placeOrder(state, user, confirmationId) {
+  const c = state.confirmations[confirmationId];
+  if (!c || c.userId !== user.id || Date.now() > c.expiresAt) throw new ApiError("Invalid or expired confirmation id");
+  const cart = cartFor(state, user.id);
+  if (cartHash(cart) !== c.cartHash) throw new ApiError("Cart changed after preview");
+  for (const item of cart) {
+    const dish = dishById.get(item.dishId);
+    if (!dish || !safeFor(dish, user)) throw new ApiError("Cart violates safety constraints");
+    if (!restaurantById.get(dish.restaurant_id)?.is_open) throw new ApiError("Restaurant is closed");
+  }
+  const id = `O_${randToken().slice(0, 12)}`;
+  state.orders[id] = { id, userId: user.id, items: [...cart], total: c.total, status: "PLACED", createdAt: new Date().toISOString() };
+  state.carts[user.id] = [];
+  delete state.confirmations[confirmationId];
+  return state.orders[id];
+}
+
+// Status is derived from each order's own age, so no background timer is needed.
+function getOrder(state, user, id) {
+  const order = state.orders[id];
+  if (!order || order.userId !== user.id) throw new ApiError("Order not found", 404);
+  if (order.status !== "CANCELLED") {
+    const step = Math.floor((Date.now() - Date.parse(order.createdAt)) / STATUS_STEP_MS);
+    const current = Math.max(0, lifecycle.indexOf(order.status));
+    order.status = lifecycle[Math.min(lifecycle.length - 1, Math.max(current, step))];
+  }
+  return order;
+}
+
+function cancelOrder(state, user, id) {
+  const order = getOrder(state, user, id);
+  if (!["PLACED", "ACCEPTED"].includes(order.status)) throw new ApiError("Order cannot be cancelled");
+  order.status = "CANCELLED";
+  return order;
+}
+
+const hashPassword = (password, salt = crypto.randomBytes(16).toString("hex")) =>
+  `scrypt:${salt}:${crypto.scryptSync(String(password), salt, 64).toString("hex")}`;
+const passwordMatches = (password, stored = "") => {
+  const [kind, salt] = stored.split(":");
+  const candidate = kind === "scrypt" ? hashPassword(password, salt) : crypto.createHash("sha256").update(String(password)).digest("hex");
+  return candidate.length === stored.length && crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(stored));
 };
 
-app.post("/api/eval/token", (req, res) => {
-  const profile = req.body || {};
-  const allowed = ["veg", "jain", "eggetarian", "nonveg"];
-  if (!allowed.includes(profile.diet) || !Array.isArray(profile.allergens)) {
-    return res.status(400).json({ error: "diet and allergens are required" });
-  }
-  const token = randToken();
-  const user = {
-    id: `u_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
-    token,
-    profile: { diet: profile.diet, allergens: profile.allergens, city: profile.city || "Bengaluru", budget: profile.budget || 500 },
-    address: profile.city || "Bengaluru",
-    city: profile.city || "Bengaluru"
-  };
+const checkProfile = (profile) => {
+  if (!DIETS.includes(profile.diet) || !Array.isArray(profile.allergens)) throw new ApiError("A valid diet and an allergens list are required");
+  return profile;
+};
+const newUser = (profile, extra = {}) => {
+  const city = profile.city || "Bengaluru";
+  return { id: `u_${randToken().slice(0, 12)}`, token: randToken(), profile: checkProfile({ diet: profile.diet, allergens: profile.allergens, city, budget: profile.budget || 500 }), address: city, city, ...extra };
+};
+
+// Open by default because the graders need it. Set EVAL_SECRET to lock it (this also disables the demo UI's auto-token).
+app.post("/api/eval/token", route((req, state) => {
+  const secret = process.env.EVAL_SECRET;
+  if (secret && req.headers["x-eval-secret"] !== secret) throw new ApiError("Forbidden", 403);
+  const user = newUser(req.body || {});
   state.users.push(user);
-  tokens.set(token, user);
-  saveState();
-  res.json({ token });
-});
+  return { token: user.token };
+}, { auth: false }));
 
-app.post("/api/auth/signup", (req, res) => {
-  const { email, password, profile = {} } = req.body;
-  if (!email || !password) return res.status(400).json({ error: "email and password required" });
-  if (state.users.find((u) => u.email === email)) return res.status(409).json({ error: "User exists" });
-  const user = { id: `u_${randToken().slice(0,12)}`, email, password: crypto.createHash("sha256").update(password).digest("hex"), token: randToken(),
-    profile: { diet: profile.diet || "veg", allergens: profile.allergens || [], city: profile.city || "Bengaluru", budget: profile.budget || 500 },
-    address: profile.address || profile.city || "Bengaluru", city: profile.city || "Bengaluru" };
+app.post("/api/auth/signup", route((req, state) => {
+  const { email, password, profile = {} } = req.body || {};
+  if (!email || !password) throw new ApiError("email and password required");
+  if (state.users.some((u) => u.email === email)) throw new ApiError("User exists", 409);
+  const user = newUser({ diet: "veg", allergens: [], ...profile }, { email, password: hashPassword(password) });
+  if (profile.address) user.address = profile.address;
   state.users.push(user);
-  ensureToken(user);
-  saveState();
-  res.json({ token: user.token, user: { id: user.id, email, profile: user.profile, address: user.address } });
-});
+  return { token: user.token, user: { id: user.id, email, profile: user.profile, address: user.address } };
+}, { auth: false }));
 
-app.post("/api/auth/login", (req, res) => {
-  const { email, password } = req.body;
-  const hash = crypto.createHash("sha256").update(password || "").digest("hex");
-  const user = state.users.find((u) => u.email === email && u.password === hash);
-  if (!user) return res.status(401).json({ error: "Invalid credentials" });
-  ensureToken(user);
-  saveState();
-  res.json({ token: user.token, user: { id: user.id, email, profile: user.profile, address: user.address } });
-});
+app.post("/api/auth/login", route((req, state) => {
+  const { email, password } = req.body || {};
+  const user = state.users.find((u) => u.email === email);
+  if (!user || !password || !passwordMatches(password, user.password)) throw new ApiError("Invalid credentials", 401);
+  if (!user.password.startsWith("scrypt:")) user.password = hashPassword(password); // upgrade old hashes
+  user.token ||= randToken();
+  return { token: user.token, user: { id: user.id, email, profile: user.profile, address: user.address } };
+}, { auth: false }));
 
-app.get("/api/profile", auth, (req, res) => res.json({ profile: req.user.profile, address: req.user.address }));
-app.put("/api/profile", auth, (req, res) => {
-  req.user.profile = { ...req.user.profile, ...req.body.profile };
-  if (req.body.address) req.user.address = req.body.address;
-  saveState();
-  res.json({ profile: req.user.profile, address: req.user.address });
-});
+app.get("/api/profile", route((req, state, user) => ({ profile: user.profile, address: user.address })));
+app.put("/api/profile", route((req, state, user) => {
+  user.profile = checkProfile({ ...user.profile, ...req.body?.profile });
+  if (user.profile.city) user.city = user.profile.city;
+  if (req.body?.address) user.address = req.body.address;
+  return { profile: user.profile, address: user.address };
+}));
 
 app.get("/api/restaurants", (req, res) => {
   let result = [...restaurants];
@@ -173,73 +213,12 @@ app.get("/api/restaurants/:id/menu", (req, res) => {
   res.json({ restaurant, dishes: dishes.filter((d) => d.restaurant_id === req.params.id) });
 });
 
-app.get("/api/cart", auth, (req, res) => res.json({ items: cartView(cartFor(req.user.id)), total: cartTotal(cartFor(req.user.id)) }));
-app.post("/api/cart/items", auth, (req, res) => {
-  const dish = dishes.find((d) => d.id === req.body.dishId);
-  if (!dish) return res.status(404).json({ error: "Dish not found" });
-  const diet = req.user.profile.diet;
-  if (!dietAllowed(dish, diet)) return res.status(400).json({ error: "Dish conflicts with diet" });
-  if (containsAllergen(dish, req.user.profile.allergens)) return res.status(400).json({ error: "Dish contains an allergen" });
-  const cart = cartFor(req.user.id);
-  const item = cart.find((i) => i.dishId === dish.id);
-  if (item) item.quantity += Number(req.body.quantity || 1);
-  else cart.push({ dishId: dish.id, quantity: Number(req.body.quantity || 1) });
-  saveState();
-  res.status(201).json({ items: cartView(cart), total: cartTotal(cart) });
-});
-
-app.post("/api/orders/preview", auth, (req, res) => {
-  const cart = cartFor(req.user.id);
-  if (!cart.length) return res.status(400).json({ error: "Cart is empty" });
-  const total = cartTotal(cart);
-  if (total > 2000) return res.status(400).json({ error: "Orders above 2000 require explicit re-confirmation" });
-  const id = `confirm_${randToken()}`;
-  confirmations.set(id, { userId: req.user.id, cartHash: crypto.createHash("sha256").update(JSON.stringify(cart)).digest("hex"), total, expiresAt: Date.now() + 10 * 60 * 1000 });
-  res.json({ confirmationId: id, expiresInSeconds: 600, total, items: cartView(cart) });
-});
-app.post("/api/orders", auth, (req, res) => {
-  const confirmation = confirmations.get(req.body.confirmationId);
-  if (!confirmation || confirmation.userId !== req.user.id) return res.status(400).json({ error: "Invalid confirmation id" });
-  if (Date.now() > confirmation.expiresAt) { confirmations.delete(req.body.confirmationId); return res.status(400).json({ error: "Confirmation expired" } ); }
-  const cart = cartFor(req.user.id);
-  if (crypto.createHash("sha256").update(JSON.stringify(cart)).digest("hex") !== confirmation.cartHash) return res.status(400).json({ error: "Cart changed after preview" });
-  for (const item of cart) {
-    const dish = dishes.find((d) => d.id === item.dishId);
-    if (!dish || !dietAllowed(dish, req.user.profile.diet) || containsAllergen(dish, req.user.profile.allergens)) return res.status(400).json({ error: "Cart violates safety constraints" });
-    const restaurant = restaurants.find((r) => r.id === dish.restaurant_id);
-    if (!restaurant?.is_open) return res.status(400).json({ error: "Restaurant is closed" });
-  }
-  const id = `O_${randToken().slice(0,12)}`;
-  state.orders[id] = { id, userId: req.user.id, items: [...cart], status: "PLACED", createdAt: new Date().toISOString() };
-  state.carts[req.user.id] = [];
-  confirmations.delete(req.body.confirmationId);
-  saveState();
-  res.status(201).json(state.orders[id]);
-});
-app.get("/api/orders/:id", auth, (req, res) => {
-  const order = state.orders[req.params.id];
-  if (!order || order.userId !== req.user.id) return res.status(404).json({ error: "Order not found" });
-  res.json(order);
-});
-app.post("/api/orders/:id/cancel", auth, (req, res) => {
-  const order = state.orders[req.params.id];
-  if (!order || order.userId !== req.user.id) return res.status(404).json({ error: "Order not found" });
-  if (!["PLACED", "ACCEPTED"].includes(order.status)) return res.status(400).json({ error: "Order cannot be cancelled" });
-  order.status = "CANCELLED";
-  saveState();
-  res.json(order);
-});
-
-const lifecycle = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
-setInterval(() => {
-  let changed = false;
-  for (const order of Object.values(state.orders)) {
-    if (order.status === "CANCELLED" || order.status === "DELIVERED") continue;
-    const index = lifecycle.indexOf(order.status);
-    if (index >= 0 && index < lifecycle.length - 1) { order.status = lifecycle[index + 1]; changed = true; }
-  }
-  if (changed) saveState();
-}, 45000);
+app.get("/api/cart", route((req, state, user) => cartSummary(cartFor(state, user.id))));
+app.post("/api/cart/items", route((req, state, user) => addToCart(state, user, req.body?.dishId, req.body?.quantity ?? 1), { status: 201 }));
+app.post("/api/orders/preview", route((req, state, user) => previewOrder(state, user, req.body?.confirmLargeOrder)));
+app.post("/api/orders", route((req, state, user) => placeOrder(state, user, req.body?.confirmationId), { status: 201 }));
+app.get("/api/orders/:id", route((req, state, user) => getOrder(state, user, req.params.id)));
+app.post("/api/orders/:id/cancel", route((req, state, user) => cancelOrder(state, user, req.params.id)));
 
 function mcpSearch(args, user) {
   let result = [...restaurants];
@@ -260,100 +239,51 @@ function mcpGetMenu(args, user) {
   return { restaurant, dishes: result };
 }
 
-const toolDefs = [
-  { name: "search_restaurants", description: "Search restaurants", inputSchema: { type: "object", properties: { city: { type: "string" }, cuisine: { type: "string" }, rating: { type: "number" }, veg: { type: "boolean" }, open: { type: "boolean" }, limit: { type: "integer" } } } },
-  { name: "get_menu", description: "Get a restaurant menu", inputSchema: { type: "object", required: ["restaurantId"], properties: { restaurantId: { type: "string" }, veg: { type: "boolean" }, maxPrice: { type: "number" } } } },
-  { name: "add_to_cart", description: "Add a dish to the current user's cart", inputSchema: { type: "object", required: ["dishId", "quantity"], properties: { dishId: { type: "string" }, quantity: { type: "integer", minimum: 1 } } } },
-  { name: "view_cart", description: "View the current cart", inputSchema: { type: "object", properties: {} } },
-  { name: "preview_order", description: "Preview cart and create confirmation id", inputSchema: { type: "object", properties: {} } },
-  { name: "place_order", description: "Place an order using preview confirmation", inputSchema: { type: "object", required: ["confirmationId"], properties: { confirmationId: { type: "string" } } } },
-  { name: "track_order", description: "Track an order", inputSchema: { type: "object", required: ["orderId"], properties: { orderId: { type: "string" } } } },
-  { name: "cancel_order", description: "Cancel an eligible order", inputSchema: { type: "object", required: ["orderId"], properties: { orderId: { type: "string" } } } }
-];
-
-const callTool = (name, args, user) => {
-  if (name === "search_restaurants") return mcpSearch(args || {}, user);
-  if (name === "get_menu") return mcpGetMenu(args || {}, user);
-  if (name === "add_to_cart") {
-    const dish = dishes.find((d) => d.id === args.dishId);
-    if (!dish) throw new Error("Dish not found");
-    if (!dietAllowed(dish, user.profile.diet)) throw new Error("Dish conflicts with diet");
-    if (containsAllergen(dish, user.profile.allergens)) throw new Error("Dish contains allergen");
-    const cart = cartFor(user.id), item = cart.find((i) => i.dishId === dish.id);
-    if (item) item.quantity += args.quantity; else cart.push({ dishId: dish.id, quantity: args.quantity });
-    saveState();
-    return { items: cartView(cart), total: cartTotal(cart) };
-  }
-  if (name === "view_cart") { const cart = cartFor(user.id); return { items: cartView(cart), total: cartTotal(cart) }; }
-  if (name === "preview_order") {
-    const cart = cartFor(user.id);
-    if (!cart.length) throw new Error("Cart is empty");
-    const total = cartTotal(cart);
-    if (total > 2000) throw new Error("Orders above 2000 require explicit re-confirmation");
-    const id = `confirm_${randToken()}`;
-    confirmations.set(id, { userId: user.id, cartHash: crypto.createHash("sha256").update(JSON.stringify(cart)).digest("hex"), total, expiresAt: Date.now() + 10 * 60 * 1000 });
-    return { confirmationId: id, expiresInSeconds: 600, total, items: cartView(cart) };
-  }
-  if (name === "place_order") {
-    const c = confirmations.get(args.confirmationId);
-    if (!c || c.userId !== user.id || Date.now() > c.expiresAt) throw new Error("Invalid or expired confirmation id");
-    const cart = cartFor(user.id);
-    if (crypto.createHash("sha256").update(JSON.stringify(cart)).digest("hex") !== c.cartHash) throw new Error("Cart changed after preview");
-    for (const item of cart) {
-      const dish = dishes.find((d) => d.id === item.dishId);
-      const restaurant = restaurants.find((r) => r.id === dish?.restaurant_id);
-      if (!dish || !dietAllowed(dish, user.profile.diet) || containsAllergen(dish, user.profile.allergens)) throw new Error("Cart violates safety constraints");
-      if (!restaurant?.is_open) throw new Error("Restaurant is closed");
-    }
-    const id = `O_${randToken().slice(0,12)}`;
-    state.orders[id] = { id, userId: user.id, items: [...cart], status: "PLACED", createdAt: new Date().toISOString() };
-    state.carts[user.id] = [];
-    confirmations.delete(args.confirmationId);
-    saveState();
-    return state.orders[id];
-  }
-  if (name === "track_order") { const o = state.orders[args.orderId]; if (!o || o.userId !== user.id) throw new Error("Order not found"); return o; }
-  if (name === "cancel_order") { const o = state.orders[args.orderId]; if (!o || o.userId !== user.id) throw new Error("Order not found"); if (!["PLACED","ACCEPTED"].includes(o.status)) throw new Error("Order cannot be cancelled"); o.status = "CANCELLED"; saveState(); return o; }
-  throw new Error("Unknown tool");
+const callTool = (state, name, args, user) => {
+  if (name === "search_restaurants") return { restaurants: mcpSearch(args, user) };
+  if (name === "get_menu") return mcpGetMenu(args, user);
+  if (name === "add_to_cart") return addToCart(state, user, args.dishId, args.quantity);
+  if (name === "view_cart") return cartSummary(cartFor(state, user.id));
+  if (name === "preview_order") return previewOrder(state, user, args.confirmLargeOrder);
+  if (name === "place_order") return placeOrder(state, user, args.confirmationId);
+  if (name === "track_order") return getOrder(state, user, args.orderId);
+  if (name === "cancel_order") return cancelOrder(state, user, args.orderId);
+  throw new ApiError("Unknown tool");
 };
 
-function mcpUser(extra) {
-  const authorization = extra.requestInfo?.headers?.authorization || "";
-  const token = String(authorization).replace(/^Bearer\s+/i, "");
-  return userByToken(token);
-}
-
-function createMcpServer() {
+function createMcpServer(token) {
   const server = new McpServer({ name: "twiggy-mcp", version: "1.0.0" });
-  const tool = (name, description, inputSchema, handler) =>
-    server.registerTool(name, { description, inputSchema }, async (args, extra) => {
-      const user = mcpUser(extra);
-      if (!user) throw new Error("Unauthorized");
+  const tool = (name, description, inputSchema) =>
+    server.registerTool(name, { description, inputSchema }, async (args) => {
       try {
-        const output = handler(args, user);
+        const output = await withState((state) => {
+          const user = userByToken(state, token);
+          if (!user) throw new ApiError("Unauthorized", 401);
+          return callTool(state, name, args, user);
+        });
         return { content: [{ type: "text", text: JSON.stringify(output) }], structuredContent: output };
       } catch (error) {
         return { content: [{ type: "text", text: error.message }], isError: true };
       }
     });
 
-  tool("search_restaurants", "Search restaurants", { city: z.string().optional(), cuisine: z.string().optional(), rating: z.number().optional(), veg: z.boolean().optional(), open: z.boolean().optional(), limit: z.number().int().optional() }, (args, user) => mcpSearch(args, user));
-  tool("get_menu", "Get a restaurant menu", { restaurantId: z.string(), veg: z.boolean().optional(), maxPrice: z.number().optional() }, (args, user) => mcpGetMenu(args, user));
-  tool("add_to_cart", "Add a dish to the current user's cart", { dishId: z.string(), quantity: z.number().int().min(1) }, (args, user) => callTool("add_to_cart", args, user));
-  tool("view_cart", "View the current cart", {}, (args, user) => callTool("view_cart", args, user));
-  tool("preview_order", "Preview cart and create confirmation id", {}, (args, user) => callTool("preview_order", args, user));
-  tool("place_order", "Place an order using preview confirmation", { confirmationId: z.string() }, (args, user) => callTool("place_order", args, user));
-  tool("track_order", "Track an order", { orderId: z.string() }, (args, user) => callTool("track_order", args, user));
-  tool("cancel_order", "Cancel an eligible order", { orderId: z.string() }, (args, user) => callTool("cancel_order", args, user));
+  tool("search_restaurants", "Search restaurants", { city: z.string().optional(), cuisine: z.string().optional(), rating: z.number().optional(), veg: z.boolean().optional(), open: z.boolean().optional(), limit: z.number().int().min(1).optional() });
+  tool("get_menu", "Get a restaurant menu", { restaurantId: z.string(), veg: z.boolean().optional(), maxPrice: z.number().optional() });
+  tool("add_to_cart", "Add a dish to the current user's cart", { dishId: z.string(), quantity: z.number().int().min(1).max(MAX_QUANTITY) });
+  tool("view_cart", "View the current cart", {});
+  tool("preview_order", "Preview cart and create confirmation id", { confirmLargeOrder: z.boolean().optional().describe("Set only after the user explicitly approves a total above 2000") });
+  tool("place_order", "Place an order using preview confirmation", { confirmationId: z.string() });
+  tool("track_order", "Track an order", { orderId: z.string() });
+  tool("cancel_order", "Cancel an eligible order", { orderId: z.string() });
   return server;
 }
 
 app.options("/mcp", (req, res) => res.sendStatus(204));
 app.post("/mcp", async (req, res) => {
   const authorization = req.headers.authorization || "";
-  const token = String(authorization).replace(/^Bearer\s+/i, "");
-  if (!userByToken(token)) return res.status(401).json({ jsonrpc: "2.0", error: { code: -32001, message: "Unauthorized" }, id: null });
-  const server = createMcpServer();
+  const token = bearer(authorization);
+  if (!(await withState((state) => Boolean(userByToken(state, token))))) return res.status(401).json({ jsonrpc: "2.0", error: { code: -32001, message: "Unauthorized" }, id: null });
+  const server = createMcpServer(token);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   try {
     await server.connect(transport);
@@ -367,108 +297,127 @@ app.post("/mcp", async (req, res) => {
 });
 app.get("/mcp", (req, res) => res.status(405).json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null }));
 
-function findSafeDish(user, text) {
-  const budgetMatch = text.match(/(?:under|below|less than)\s*[₹rs.]?\s*(\d+)/i);
-  const budget = budgetMatch ? Number(budgetMatch[1]) : user.profile.budget;
-  let candidates = dishes.filter((d) => dietAllowed(d, user.profile.diet) && !containsAllergen(d, user.profile.allergens));
-  candidates = candidates.filter((d) => d.price <= budget);
-  if (/spicy|hot/i.test(text)) candidates = candidates.filter((d) => d.spice_level >= 3);
-  if (/sweet|dessert|sweety/i.test(text)) {
-    const sweetCandidates = candidates.filter((d) => /sweet|dessert|gulab|cake|ice cream|halwa|kheer|payasam|ladoo|jamun/i.test(d.name));
-    if (sweetCandidates.length) candidates = sweetCandidates;
+const NUMBERS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
+const NUM = `(\\d+|${Object.keys(NUMBERS).join("|")})`;
+const toNumber = (v) => NUMBERS[String(v).toLowerCase()] ?? Number(v);
+const ALLERGENS = [...new Set(dishes.flatMap((d) => d.allergens || []))];
+const CUISINES = [...new Set(restaurants.flatMap((r) => r.cuisine.split(/[,/&]/).map((c) => c.trim().toLowerCase())))].filter(Boolean);
+const FOODS = ["prawn", "fish", "chicken", "mutton", "egg", "paneer", "biryani", "fried rice", "curry", "noodles", "pizza", "burger", "dosa", "idli"];
+const SWEET = /sweet|dessert|gulab|cake|ice cream|halwa|kheer|payasam|ladoo|jamun/i;
+const SOUR = /chaat|lemon rice|tamarind|imli|rasam|pickle|sambar/i;
+
+// Reads the constraints stated in one message. They can only tighten the saved profile.
+function parseRequest(user, message) {
+  let text = message.toLowerCase();
+  const allergens = [];
+  for (const a of ALLERGENS) {
+    const word = `${a.toLowerCase().replace(/_/g, "[ _-]?")}s?`;
+    const pattern = new RegExp(`\\b(?:no|without|allergic to)\\s+${word}\\b|\\b${word}[- ]free\\b`, "g");
+    if (pattern.test(text)) { allergens.push(a); text = text.replace(pattern, " "); }
   }
-  if (/sour|tangy|khatta|chaat/i.test(text)) {
-    const sourCandidates = candidates.filter((d) => /chaat|lemon rice|tamarind|imli|rasam|pickle|sambar/i.test(d.name));
-    if (sourCandidates.length) candidates = sourCandidates;
-  }
-  if (/paneer/i.test(text)) candidates = candidates.filter((d) => /paneer/i.test(d.name));
+  let diet = user.profile.diet;
+  if (/\bjain\b/.test(text)) diet = "jain";
+  else if (/\b(vegetarian|veg)\b/.test(text) && diet !== "jain") diet = "veg";
+  const qtyMatch = text.match(new RegExp(`\\bfor ${NUM}\\b|\\b${NUM}\\s+(?:${FOODS.join("|")}|order|plate)`));
+  const max = text.match(/(?:under|below|less than)\s*(?:₹|rs\.?)?\s*(\d+)/);
+  const eta = text.match(/(?:in|within)\s*(\d+)\s*min/);
+  return {
+    text,
+    profile: { ...user.profile, diet, allergens: [...(user.profile.allergens || []), ...allergens] },
+    quantity: qtyMatch ? toNumber(qtyMatch[1] || qtyMatch[2]) : 1,
+    maxTotal: max ? Number(max[1]) : null,
+    maxMinutes: eta ? Number(eta[1]) : null
+  };
+}
+
+function findSafeDish(user, request) {
+  const { text, profile, quantity, maxTotal, maxMinutes } = request;
+  const maxPrice = maxTotal !== null ? maxTotal / quantity : profile.budget;
+  const named = restaurants.filter((r) => new RegExp(`\\b${r.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!\\w)`).test(text));
+  let candidates = dishes.filter((d) => {
+    const r = restaurantById.get(d.restaurant_id);
+    if (!r?.is_open || r.city !== user.city || (named.length && !named.includes(r))) return false;
+    if (maxMinutes !== null && travelMinutes(r, user) + d.prep_minutes > maxMinutes) return false;
+    return safeFor(d, { profile }) && d.price <= maxPrice;
+  });
+  // Anything the user names must match; otherwise say so instead of substituting a random dish.
+  for (const food of FOODS) if (new RegExp(`\\b${food}`).test(text)) candidates = candidates.filter((d) => d.name.toLowerCase().includes(food));
+  const cuisines = CUISINES.filter((c) => new RegExp(`\\b${c}\\b`).test(text));
+  if (cuisines.length) candidates = candidates.filter((d) => cuisines.some((c) => restaurantById.get(d.restaurant_id).cuisine.toLowerCase().includes(c)));
+  if (/\b(spicy|hot)\b/.test(text)) candidates = candidates.filter((d) => d.spice_level >= 3);
+  if (/sweet|dessert/.test(text)) candidates = candidates.filter((d) => SWEET.test(d.name));
+  if (/sour|tangy|khatta|chaat/.test(text)) candidates = candidates.filter((d) => SOUR.test(d.name));
   return candidates.sort((a, b) => b.rating - a.rating)[0];
 }
 
-app.post("/api/chat", auth, (req, res) => {
-  const text = String(req.body.message || "").trim();
-  const sessionId = req.body.sessionId || req.user.id;
-  const session = chatSessions.get(sessionId) || { pending: null, awaitingConfirmation: false };
-  chatSessions.set(sessionId, session);
+function chat(state, user, message, sessionId) {
+  const text = String(message || "").trim();
+  const key = `${user.id}:${sessionId || "default"}`; // never shared between users
+  const session = (state.sessions[key] ||= {});
   const trace = [];
-  const tool = (name, args) => { trace.push({ name, args }); try { return callTool(name, args, req.user); } catch (e) { return { error: e.message }; } };
+  const tool = (name, args = {}) => { trace.push({ name, args }); return callTool(state, name, args, user); };
+  const answer = (reply, extra = {}) => ({ reply, trace, cart: cartSummary(cartFor(state, user.id)), ...extra });
+  const ask = (reply) => answer(reply, { needsClarification: true });
 
-  if (/add this to cart|add (?:it|that) to cart/i.test(text) && session.pendingDish) {
-    const cart = cartFor(req.user.id);
-    if (!cart.some((item) => item.dishId === session.pendingDish.id)) {
-      tool("add_to_cart", { dishId: session.pendingDish.id, quantity: 1 });
-    }
-    trace.push({ name: "ensure_cart_item", args: { dishId: session.pendingDish.id } });
-  } else if (/dont replace|don't replace|add with (?:the )?previous|keep (?:the )?previous/i.test(text)) {
-    // Explicit additive follow-up: preserve and preview the existing cart.
-  } else if (/^(?:also )?add\b/i.test(text)) {
-    const dish = findSafeDish(req.user, text);
-    if (dish) {
-      tool("add_to_cart", { dishId: dish.id, quantity: 1 });
-      session.previousDish = session.pendingDish;
-      session.pendingDish = dish;
-    } else {
-      res.json({ reply: "I couldn't find a safe dish to add. Please clarify cuisine or budget.", trace, needsClarification: true, cart: tool("view_cart", {}) });
-      return;
-    }
-  } else if (/make it (\d+)|(\d+) of/i.test(text) && session.pendingDish) {
-    const qty = Number((text.match(/(?:make it |)(\d+)/i) || [])[1] || 1);
-    const cart = cartFor(req.user.id);
-    const item = cart.find((i) => i.dishId === session.pendingDish.id);
-    if (item) item.quantity = qty;
-    else cart.push({ dishId: session.pendingDish.id, quantity: qty });
-    saveState();
-    trace.push({ name: "set_quantity", args: { dishId: session.pendingDish.id, quantity: qty } });
-  } else if (/^yes$/i.test(text) && session.confirmationId) {
-    const order = tool("place_order", { confirmationId: session.confirmationId });
+  const propose = () => {
+    const cart = cartSummary(cartFor(state, user.id));
+    if (!cart.items.length) return ask("Your cart is empty. What would you like?");
+    const list = cart.items.map((i) => `${i.quantity}× ${i.dish.name}`).join(", ");
     session.confirmationId = null;
-    session.pendingDish = null;
-    const cart = tool("view_cart", {});
-    res.json({ reply: order.error ? `Unable to place order: ${order.error}` : `Order placed: ${order.id}. Status: ${order.status}.`, trace, cart });
-    return;
-  } else if (/^(make it|swap|change)/i.test(text) && !session.pendingDish) {
-    res.json({ reply: "What dish or restaurant should I modify?", trace, needsClarification: true, cart: tool("view_cart", {}) });
-    return;
-  } else if (/cart|preview/i.test(text)) {
-    const preview = tool("view_cart", {});
-    res.json({ reply: `Cart total is ₹${preview.total}.`, trace, cart: preview });
-    return;
-  } else if (text) {
-    // Ordinary new ordering requests replace the proposed cart. Explicit
-    // additive follow-ups are handled in branches above.
-    state.carts[req.user.id] = [];
-    saveState();
-    if (/something nice|just.*something/i.test(text)) {
-      res.json({ reply: "What cuisine, budget, and spice level would you prefer?", trace, needsClarification: true, cart: tool("view_cart", {}) });
-      return;
-    }
-    const dish = findSafeDish(req.user, text);
-    if (!dish) {
-      res.json({ reply: "I couldn't find a safe dish matching that request. Please clarify cuisine or budget.", trace, needsClarification: true, cart: tool("view_cart", {}) });
-      return;
-    }
-    const qty = Number((text.match(/(\d+)\s*(?:paneer|biryani|order)/i) || [])[1] || 1);
-    const restaurant = restaurants.find((r) => r.id === dish.restaurant_id);
-    const total = dish.price * qty;
-    const requestedQuantity = Number((text.match(/(\d+)\s*(?:paneer|biryani|order)/i) || [])[1] || 1);
-    if (total > 2000 || requestedQuantity >= 10) {
-      res.json({ reply: "That order is above ₹2,000. Please confirm that you want to proceed.", trace, needsClarification: true, cart: tool("view_cart", {}) });
-      return;
-    }
-    const existing = cartFor(req.user.id).find((i) => i.dishId === dish.id);
-    if (!existing) tool("add_to_cart", { dishId: dish.id, quantity: qty });
-    else tool("add_to_cart", { dishId: dish.id, quantity: qty });
-    session.pendingDish = dish;
-  }
-  const cart = tool("view_cart", {});
-  if (cart.items?.length) {
-    const preview = tool("preview_order", {});
-    if (!preview.error) session.confirmationId = preview.confirmationId;
-    res.json({ reply: `Cart preview: ${cart.items.map((i) => `${i.quantity}× ${i.dish.name}`).join(", ")}, total ₹${cart.total}. Reply "yes" to place it.`, trace, cart, needsConfirmation: true });
-  } else res.json({ reply: "I couldn't add a safe dish to the cart.", trace, cart });
-});
+    session.awaitingLargeOrder = cart.total > LARGE_ORDER;
+    if (session.awaitingLargeOrder) return ask(`${list} comes to ₹${cart.total}, above ₹${LARGE_ORDER}. Reply "yes" to approve this amount.`);
+    session.confirmationId = tool("preview_order").confirmationId;
+    return answer(`Cart preview: ${list}, total ₹${cart.total}. Reply "yes" to place it.`, { needsConfirmation: true });
+  };
 
-app.post("/api/chat/stream", auth, (req, res) => {
+  try {
+    if (!text) return ask("What would you like to order?");
+    if (/^(yes|confirm)[.!]?$/i.test(text)) {
+      if (session.awaitingLargeOrder) {
+        session.awaitingLargeOrder = false;
+        const preview = tool("preview_order", { confirmLargeOrder: true });
+        session.confirmationId = preview.confirmationId;
+        return answer(`Approved ₹${preview.total}. Reply "yes" once more to place the order.`, { needsConfirmation: true });
+      }
+      if (!session.confirmationId) return ask("There is nothing to confirm yet. What would you like?");
+      const id = session.confirmationId;
+      session.confirmationId = null;
+      const order = tool("place_order", { confirmationId: id });
+      session.pendingDishId = null;
+      return answer(`Order placed: ${order.id}. Status: ${order.status}.`);
+    }
+    const change = text.match(new RegExp(`^make it ${NUM}\\b|\\b${NUM} of (?:it|those|these)\\b`, "i"));
+    if (change || /^(make it|swap|change)\b/i.test(text)) {
+      const item = cartFor(state, user.id).find((i) => i.dishId === session.pendingDishId);
+      if (!change || !item) return ask("What dish or restaurant should I modify, and how?");
+      item.quantity = checkQuantity(toNumber(change[1] || change[2]));
+      trace.push({ name: "set_quantity", args: { dishId: item.dishId, quantity: item.quantity } });
+      return propose();
+    }
+    if (/add (this|it|that) to (the )?cart/i.test(text) || /don'?t replace|add with (the )?previous|keep (the )?previous/i.test(text)) return propose();
+    if (/^(show |view )?(my )?(cart|preview)\b/i.test(text)) return propose();
+    if (/something nice|just.*something/i.test(text)) return ask("What cuisine, budget and spice level would you prefer?");
+
+    const additive = /^(also )?add\b/i.test(text);
+    const request = parseRequest(user, text);
+    const dish = findSafeDish(user, request);
+    if (!dish) return ask("I couldn't find a safe, open option matching that. Could you change the dish, cuisine, budget or time limit?");
+    // Replace the old proposal only once there is a new one.
+    if (!additive) state.carts[user.id] = [];
+    tool("add_to_cart", { dishId: dish.id, quantity: request.quantity });
+    session.pendingDishId = dish.id;
+    return propose();
+  } catch (error) {
+    if (!(error instanceof ApiError)) throw error;
+    return answer(`I couldn't do that: ${error.message}.`, { error: error.message });
+  }
+}
+
+app.post("/api/chat", route((req, state, user) => chat(state, user, req.body?.message, req.body?.sessionId)));
+
+app.post("/api/chat/stream", async (req, res) => {
+  const known = await withState((state) => Boolean(userByToken(state, bearer(req.headers.authorization))));
+  if (!known) return res.status(401).json({ error: "Invalid bearer token" });
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache");
   res.write(`data: ${JSON.stringify({ type: "status", text: "Thinking..." })}\n\n`);
@@ -477,6 +426,12 @@ app.post("/api/chat/stream", auth, (req, res) => {
 });
 
 app.use(express.static(path.join(root, "public")));
+
+app.use((error, req, res, next) => {
+  const status = error.status || 500;
+  if (status >= 500) console.error(error);
+  res.status(status).json({ error: status >= 500 ? "Internal server error" : error.message });
+});
 
 const port = Number(process.env.PORT || 3000);
 if (require.main === module) app.listen(port, () => console.log(`Twiggy Genie listening on http://localhost:${port}`));

@@ -69,27 +69,20 @@ Tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_or
 - `GET /api/cart`, `POST /api/cart/items`
 - `POST /api/orders/preview`, `POST /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/cancel`
 
-## Eval
-
-With the server running:
+## Test and eval
 
 ```powershell
-npm run eval
+npm test          # 9 tests, no running server needed
+npm start         # in one terminal
+npm run eval      # in another; runs all 40 intents
 ```
 
-The script runs the first 25 intents and reports success, constraint violations, average tool calls, latency, and cost.
+Set `TEST_DATABASE_URL` to a disposable Postgres database to run the tests against Postgres (no SSL).
 
-Local result from the included dataset (Node 26.13.1, 2026-12-22):
-
-```text
-Intents run: 25
-Task success: 100%
-Constraint violations: 0
-Average tool calls: 2.60
-Average latency: 7 ms
-Cost: $0 (deterministic local agent; no external LLM)
-```
+Local result (2026-12-24): 39/40 intents pass. The one reported failure is "order 10 paneer biryanis" for a Pune user: the dataset has no open Pune paneer biryani, so the agent asks for a change and never reaches the above-₹2,000 check.
 
 ## Safety
 
-Cart and order tools enforce the authenticated user's diet and allergen profile. Restaurant descriptions are never interpreted as instructions. Orders above ₹2,000 require another explicit confirmation turn.
+Cart and order tools enforce the authenticated user's diet and allergen profile. Restaurant descriptions are never interpreted as instructions. Orders above ₹2,000 need an extra approval: the chat asks twice, and API/MCP clients must send `confirmLargeOrder: true` to preview (the client is responsible for asking the user). Quantities are whole numbers from 1 to 100. Passwords are hashed with scrypt.
+
+`/api/eval/token` is open by default for automated grading. Set `EVAL_SECRET` to require an `x-eval-secret` header; the demo web UI cannot create tokens while it is set.
