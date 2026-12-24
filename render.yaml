@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: twiggy-genie
+    runtime: node
+    repo: https://github.com/beyond-techie/twiggy-genie
+    plan: free
+    branch: master
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: PORT
+        value: 10000
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
