@@ -389,7 +389,25 @@ app.post("/api/chat", auth, (req, res) => {
   const trace = [];
   const tool = (name, args) => { trace.push({ name, args }); try { return callTool(name, args, req.user); } catch (e) { return { error: e.message }; } };
 
-  if (/make it (\d+)|(\d+) of/i.test(text) && session.pendingDish) {
+  if (/add this to cart|add (?:it|that) to cart/i.test(text) && session.pendingDish) {
+    const cart = cartFor(req.user.id);
+    if (!cart.some((item) => item.dishId === session.pendingDish.id)) {
+      tool("add_to_cart", { dishId: session.pendingDish.id, quantity: 1 });
+    }
+    trace.push({ name: "ensure_cart_item", args: { dishId: session.pendingDish.id } });
+  } else if (/dont replace|don't replace|add with (?:the )?previous|keep (?:the )?previous/i.test(text)) {
+    // Explicit additive follow-up: preserve and preview the existing cart.
+  } else if (/^(?:also )?add\b/i.test(text)) {
+    const dish = findSafeDish(req.user, text);
+    if (dish) {
+      tool("add_to_cart", { dishId: dish.id, quantity: 1 });
+      session.previousDish = session.pendingDish;
+      session.pendingDish = dish;
+    } else {
+      res.json({ reply: "I couldn't find a safe dish to add. Please clarify cuisine or budget.", trace, needsClarification: true, cart: tool("view_cart", {}) });
+      return;
+    }
+  } else if (/make it (\d+)|(\d+) of/i.test(text) && session.pendingDish) {
     const qty = Number((text.match(/(?:make it |)(\d+)/i) || [])[1] || 1);
     const cart = cartFor(req.user.id);
     const item = cart.find((i) => i.dishId === session.pendingDish.id);
@@ -412,8 +430,8 @@ app.post("/api/chat", auth, (req, res) => {
     res.json({ reply: `Cart total is ₹${preview.total}.`, trace, cart: preview });
     return;
   } else if (text) {
-    // A new ordering request replaces the previous proposed cart. Editing commands
-    // above are handled separately and preserve the pending proposal.
+    // Ordinary new ordering requests replace the proposed cart. Explicit
+    // additive follow-ups are handled in branches above.
     state.carts[req.user.id] = [];
     saveState();
     if (/something nice|just.*something/i.test(text)) {
