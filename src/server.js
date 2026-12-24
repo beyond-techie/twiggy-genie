@@ -373,6 +373,10 @@ function findSafeDish(user, text) {
   let candidates = dishes.filter((d) => dietAllowed(d, user.profile.diet) && !containsAllergen(d, user.profile.allergens));
   candidates = candidates.filter((d) => d.price <= budget);
   if (/spicy|hot/i.test(text)) candidates = candidates.filter((d) => d.spice_level >= 3);
+  if (/sweet|dessert|sweety/i.test(text)) {
+    const sweetCandidates = candidates.filter((d) => /sweet|dessert|gulab|cake|ice cream|halwa|kheer|payasam|ladoo|jamun/i.test(d.name));
+    if (sweetCandidates.length) candidates = sweetCandidates;
+  }
   if (/paneer/i.test(text)) candidates = candidates.filter((d) => /paneer/i.test(d.name));
   return candidates.sort((a, b) => b.rating - a.rating)[0];
 }
@@ -387,7 +391,12 @@ app.post("/api/chat", auth, (req, res) => {
 
   if (/make it (\d+)|(\d+) of/i.test(text) && session.pendingDish) {
     const qty = Number((text.match(/(?:make it |)(\d+)/i) || [])[1] || 1);
-    tool("add_to_cart", { dishId: session.pendingDish.id, quantity: qty });
+    const cart = cartFor(req.user.id);
+    const item = cart.find((i) => i.dishId === session.pendingDish.id);
+    if (item) item.quantity = qty;
+    else cart.push({ dishId: session.pendingDish.id, quantity: qty });
+    saveState();
+    trace.push({ name: "set_quantity", args: { dishId: session.pendingDish.id, quantity: qty } });
   } else if (/^yes$/i.test(text) && session.confirmationId) {
     const order = tool("place_order", { confirmationId: session.confirmationId });
     session.confirmationId = null;
@@ -403,6 +412,10 @@ app.post("/api/chat", auth, (req, res) => {
     res.json({ reply: `Cart total is ₹${preview.total}.`, trace, cart: preview });
     return;
   } else if (text) {
+    // A new ordering request replaces the previous proposed cart. Editing commands
+    // above are handled separately and preserve the pending proposal.
+    state.carts[req.user.id] = [];
+    saveState();
     if (/something nice|just.*something/i.test(text)) {
       res.json({ reply: "What cuisine, budget, and spice level would you prefer?", trace, needsClarification: true, cart: tool("view_cart", {}) });
       return;
