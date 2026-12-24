@@ -377,6 +377,10 @@ function findSafeDish(user, text) {
     const sweetCandidates = candidates.filter((d) => /sweet|dessert|gulab|cake|ice cream|halwa|kheer|payasam|ladoo|jamun/i.test(d.name));
     if (sweetCandidates.length) candidates = sweetCandidates;
   }
+  if (/sour|tangy|khatta|chaat/i.test(text)) {
+    const sourCandidates = candidates.filter((d) => /chaat|lemon rice|tamarind|imli|rasam|pickle|sambar/i.test(d.name));
+    if (sourCandidates.length) candidates = sourCandidates;
+  }
   if (/paneer/i.test(text)) candidates = candidates.filter((d) => /paneer/i.test(d.name));
   return candidates.sort((a, b) => b.rating - a.rating)[0];
 }
