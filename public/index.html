@@ -33,17 +33,32 @@
 </main>
 <script>
 let token = localStorage.twiggyToken;
+async function createToken() {
+  const r = await fetch('/api/eval/token', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({diet:'veg',allergens:['peanut'],city:'Bengaluru',budget:500})});
+  if (!r.ok) throw new Error(`Token request failed (${r.status})`);
+  const data = await r.json();
+  token = data.token;
+  localStorage.twiggyToken = token;
+}
 async function ensureToken() {
-  if (!token) {
-    const r = await fetch('/api/eval/token', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({diet:'veg',allergens:['peanut'],city:'Bengaluru',budget:500})});
-    token = (await r.json()).token; localStorage.twiggyToken=token;
+  try {
+    if (!token) await createToken();
+    await refreshCart();
+  } catch (error) {
+    document.querySelector('#cart').textContent = 'Unable to load cart';
   }
-  refreshCart();
 }
 function add(role,text) { const d=document.createElement('div'); d.className='message '+role; d.textContent=text; document.querySelector('#messages').appendChild(d); d.scrollIntoView(); }
 async function refreshCart() {
-  const r=await fetch('/api/cart',{headers:{Authorization:'Bearer '+token}});
-  if(!r.ok)return;
+  let r = await fetch('/api/cart',{headers:{Authorization:'Bearer '+token}});
+  if (r.status === 401) {
+    await createToken();
+    r = await fetch('/api/cart',{headers:{Authorization:'Bearer '+token}});
+  }
+  if (!r.ok) {
+    document.querySelector('#cart').textContent = `Unable to load cart (${r.status})`;
+    return;
+  }
   const c=await r.json();
   document.querySelector('#cart').innerHTML=c.items?.length ? c.items.map(i=>`<div class="item">${i.quantity}× ${i.dish?.name||i.dishId}<br>₹${i.dish?.price||0}</div>`).join('')+`<b>Total ₹${c.total}</b>`:'Cart is empty';
 }
